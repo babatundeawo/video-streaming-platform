@@ -1,0 +1,152 @@
+rules_version = '2';
+
+// Deny by default: anything not listed here cannot be read or written.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function verified() { return signedIn() && request.auth.token.email_verified == true; }
+    function isUser(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function text(value, min, max) { return value is string && value.size() >= min && value.size() <= max; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function movedBy(field, delta) {
+      return changed().hasOnly([field]) && request.resource.data[field] == resource.data[field] + delta;
+    }
+
+    // Admins are added by hand in the Firebase Console. Nobody can write here from the site.
+    match /admins/{uid} {
+      allow get: if isUser(uid);
+    }
+
+    match /profiles/{uid} {
+      allow read: if true;
+      allow create: if isUser(uid)
+        && request.resource.data.keys().hasOnly(['name', 'bio', 'subscribers', 'createdAt'])
+        && text(request.resource.data.name, 1, 40)
+        && text(request.resource.data.bio, 0, 300)
+        && request.resource.data.subscribers == 0
+        && request.resource.data.createdAt == request.time;
+      allow update: if (isUser(uid)
+          && changed().hasOnly(['name', 'bio'])
+          && text(request.resource.data.name, 1, 40)
+          && text(request.resource.data.bio, 0, 300))
+        || (signedIn() && request.auth.uid != uid && (
+             (movedBy('subscribers', 1) && !exists(subscription(uid)) && existsAfter(subscription(uid)))
+          || (movedBy('subscribers', -1) && exists(subscription(uid)) && !existsAfter(subscription(uid)))));
+    }
+
+    function subscription(creator) {
+      return /databases/$(database)/documents/users/$(request.auth.uid)/subscriptions/$(creator);
+    }
+
+    match /users/{uid}/subscriptions/{creator} {
+      allow read: if isUser(uid);
+      allow create: if isUser(uid) && uid != creator
+        && request.resource.data.keys().hasOnly(['createdAt'])
+        && getAfter(/databases/$(database)/documents/profiles/$(creator)).data.subscribers
+           == get(/databases/$(database)/documents/profiles/$(creator)).data.subscribers + 1;
+      allow delete: if isUser(uid)
+        && getAfter(/databases/$(database)/documents/profiles/$(creator)).data.subscribers
+           == get(/databases/$(database)/documents/profiles/$(creator)).data.subscribers - 1;
+    }
+
+    match /users/{uid}/private/library {
+      allow read: if isUser(uid);
+      allow write: if isUser(uid)
+        && request.resource.data.keys().hasOnly(['watchLater', 'playlists'])
+        && request.resource.data.watchLater is list && request.resource.data.watchLater.size() <= 200
+        && request.resource.data.playlists is list && request.resource.data.playlists.size() <= 30;
+    }
+
+    match /videos/{videoId} {
+      function videoText(d) {
+        return text(d.title, 3, 100)
+          && text(d.description, 0, 2000)
+          && d.category in ['Education', 'Music', 'Faith', 'Technology', 'Travel', 'Comedy', 'Sports', 'Lifestyle', 'Other']
+          && text(d.captions, 0, 50000)
+          && d.allowDownload is bool;
+      }
+
+      allow read: if true;
+      allow create: if verified()
+        && request.resource.data.keys().hasOnly(['title', 'description', 'category', 'captions', 'allowDownload',
+             'ownerId', 'ownerName', 'url', 'duration', 'bytes', 'views', 'likes', 'createdAt'])
+        && videoText(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerName == get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.name
+        && request.resource.data.url.matches('https://res[.]cloudinary[.]com/.+/video/upload/.+')
+        && request.resource.data.duration is number
+        && request.resource.data.bytes is int && request.resource.data.bytes <= 104857600
+        && request.resource.data.views == 0
+        && request.resource.data.likes == 0
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if (isUser(resource.data.ownerId)
+          && changed().hasOnly(['title', 'description', 'category', 'captions', 'allowDownload'])
+          && videoText(request.resource.data))
+        || (signedIn() && (
+             (movedBy('views', 1) && !exists(marker('views')) && existsAfter(marker('views')))
+          || (movedBy('likes', 1) && !exists(marker('likes')) && existsAfter(marker('likes')))
+          || (movedBy('likes', -1) && exists(marker('likes')) && !existsAfter(marker('likes')))));
+
+      allow delete: if signedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      function marker(kind) {
+        return /databases/$(database)/documents/videos/$(videoId)/$(kind)/$(request.auth.uid);
+      }
+      function counter(field, when) {
+        return when.data[field];
+      }
+
+      match /likes/{uid} {
+        allow get: if isUser(uid);
+        allow create: if isUser(uid)
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && counter('likes', getAfter(/databases/$(database)/documents/videos/$(videoId)))
+             == counter('likes', get(/databases/$(database)/documents/videos/$(videoId))) + 1;
+        allow delete: if isUser(uid)
+          && counter('likes', getAfter(/databases/$(database)/documents/videos/$(videoId)))
+             == counter('likes', get(/databases/$(database)/documents/videos/$(videoId))) - 1;
+      }
+
+      match /views/{uid} {
+        allow get: if isUser(uid);
+        allow create: if isUser(uid)
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && counter('views', getAfter(/databases/$(database)/documents/videos/$(videoId)))
+             == counter('views', get(/databases/$(database)/documents/videos/$(videoId))) + 1;
+      }
+
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if verified()
+          && exists(/databases/$(database)/documents/videos/$(videoId))
+          && request.resource.data.keys().hasOnly(['authorId', 'authorName', 'text', 'createdAt', 'editedAt'])
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.authorName == get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.name
+          && text(request.resource.data.text, 1, 1000)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.editedAt == null;
+        allow update: if isUser(resource.data.authorId)
+          && changed().hasOnly(['text', 'editedAt'])
+          && text(request.resource.data.text, 1, 1000)
+          && request.resource.data.editedAt == request.time;
+        allow delete: if signedIn() && (resource.data.authorId == request.auth.uid
+          || get(/databases/$(database)/documents/videos/$(videoId)).data.ownerId == request.auth.uid
+          || isAdmin());
+      }
+    }
+
+    // One report per person per video. Only admins can read them.
+    match /reports/{reportId} {
+      allow create: if verified()
+        && reportId == request.resource.data.videoId + '_' + request.auth.uid
+        && request.resource.data.keys().hasOnly(['videoId', 'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && text(request.resource.data.reason, 3, 500)
+        && request.resource.data.createdAt == request.time;
+      allow read, delete: if isAdmin();
+    }
+  }
+}
