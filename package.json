@@ -17,7 +17,7 @@
     "check": "node scripts/check-dist.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/bricolage-grotesque": "^5.3.1",
+    "@fontsource-variable/bricolage-grotesque": "^6.0.2",
     "@fontsource-variable/figtree": "^5.3.1",
     "firebase": "^13.4.0",
     "react": "^19.3.1",
